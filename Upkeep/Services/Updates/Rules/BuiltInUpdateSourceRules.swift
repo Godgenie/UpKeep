@@ -40,8 +40,21 @@ extension UpdateSourceRuleSet {
     ///   `desktop-v` tags are the Mac app.
     /// - `gigamoney`: GigaMoney's app-update.yml is a localhost placeholder; its
     ///   bundled tenant feed map names the production feed.
+    /// - `cap`: Cap updates from a CrabNebula dynamic update server, whose endpoint is
+    ///   only in the app's compressed Tauri configuration. It answers 204 when the
+    ///   installed version is current; its GitHub releases carry the notes, not packages.
     static let builtInRulesJSON = #"""
         [
+          {
+            "id": "cap",
+            "name": "Cap",
+            "kind": "updaterFeed",
+            "format": "tauri",
+            "match": { "bundleIdentifier": "so.cap.desktop" },
+            "feed": "https://cdn.crabnebula.app/update/cap/cap/darwin-{tauriArch}/{version}",
+            "homepage": "https://cap.so",
+            "releaseNotes": "https://github.com/CapSoftware/Cap/releases/tag/cap-v{latestVersion}"
+          },
           {
             "id": "reasonix",
             "name": "Reasonix",

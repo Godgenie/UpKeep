@@ -14,6 +14,9 @@ struct TauriUpdateManifest: Equatable, Sendable {
     var releaseNotesURL: URL?
     var downloadPageURL: URL?
     var platforms: [String: Platform]
+    /// The one package a dynamic update server answers with, chosen for the target in
+    /// the request instead of listed by platform.
+    var package: Platform? = nil
 
     func homepageURL(
         endpoint: URL? = nil,
@@ -28,6 +31,11 @@ struct TauriUpdateManifest: Equatable, Sendable {
     }
 
     func selectedPlatform(architecture: MacCPUArchitecture = .current) -> Platform? {
+        // Tauri's Mac updater installs only an app archive, so this URL needn't name
+        // one: CrabNebula's carries the file name in its Content-Disposition.
+        if let package {
+            return package
+        }
         let preferredKeys: [String]
         switch architecture {
         case .arm64:
@@ -69,32 +77,28 @@ struct TauriUpdateManifest: Equatable, Sendable {
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let version = (json["version"] as? String)?.trimmingCharacters(
                 in: .whitespacesAndNewlines),
-            !version.isEmpty,
-            let rawPlatforms = json["platforms"] as? [String: Any]
+            !version.isEmpty
         else {
             return nil
         }
 
         var platforms: [String: Platform] = [:]
-        for (key, value) in rawPlatforms {
-            guard
-                let dictionary = value as? [String: Any],
-                let urlString = dictionary["url"] as? String,
-                let url = SecureUpdateURL.https(string: urlString)
-            else {
-                continue
+        let package: Platform?
+        if let rawPlatforms = json["platforms"] as? [String: Any] {
+            for (key, value) in rawPlatforms {
+                if let dictionary = value as? [String: Any],
+                    let platform = Self.platform(in: dictionary)
+                {
+                    platforms[key] = platform
+                }
             }
-            platforms[key] = Platform(
-                url: url,
-                sha256: (dictionary["sha256"] as? String)?.trimmingCharacters(
-                    in: .whitespacesAndNewlines),
-                sha512: (dictionary["sha512"] as? String)?.trimmingCharacters(
-                    in: .whitespacesAndNewlines),
-                size: JSONByteCount.parse(dictionary["size"])
-            )
+            package = nil
+        } else {
+            // A dynamic update server describes one package at the top level.
+            package = Self.platform(in: json)
         }
 
-        guard !platforms.isEmpty else {
+        guard !platforms.isEmpty || package != nil else {
             return nil
         }
 
@@ -113,7 +117,24 @@ struct TauriUpdateManifest: Equatable, Sendable {
             ),
             downloadPageURL: (json["download_page"] as? String).flatMap(
                 SecureUpdateURL.https(string:)),
-            platforms: platforms
+            platforms: platforms,
+            package: package
+        )
+    }
+
+    private static func platform(in dictionary: [String: Any]) -> Platform? {
+        guard let urlString = dictionary["url"] as? String,
+            let url = SecureUpdateURL.https(string: urlString)
+        else {
+            return nil
+        }
+        return Platform(
+            url: url,
+            sha256: (dictionary["sha256"] as? String)?.trimmingCharacters(
+                in: .whitespacesAndNewlines),
+            sha512: (dictionary["sha512"] as? String)?.trimmingCharacters(
+                in: .whitespacesAndNewlines),
+            size: JSONByteCount.parse(dictionary["size"])
         )
     }
 
@@ -127,8 +148,29 @@ struct TauriUpdateManifest: Equatable, Sendable {
 }
 
 struct TauriUpdateProvider: Sendable {
-    var fetchData: @Sendable (URL) async throws -> Data? = {
-        try await UpdateHTTP.successfulData(from: $0)
+    var fetchData: @Sendable (URL) async throws -> Data?
+    /// The update endpoint's answer with its status: a dynamic update server answers
+    /// 204 when the version in the request is current.
+    var fetchResponse: @Sendable (URL) async throws -> (statusCode: Int, data: Data)?
+
+    init() {
+        fetchData = { try await UpdateHTTP.successfulData(from: $0) }
+        fetchResponse = { try await UpdateHTTP.response(from: $0) }
+    }
+
+    init(fetchData: @escaping @Sendable (URL) async throws -> Data?) {
+        self.fetchData = fetchData
+        fetchResponse = { url in try await fetchData(url).map { (200, $0) } }
+    }
+
+    init(fetchResponse: @escaping @Sendable (URL) async throws -> (statusCode: Int, data: Data)?) {
+        self.fetchResponse = fetchResponse
+        fetchData = { url in
+            guard let response = try await fetchResponse(url),
+                (200..<300).contains(response.statusCode), response.statusCode != 204
+            else { return nil }
+            return response.data
+        }
     }
 
     func check(_ application: AppRecord, fallbackNotes: AppRecord? = nil) async -> AppRecord {
@@ -142,8 +184,13 @@ struct TauriUpdateProvider: Sendable {
         }
 
         do {
-            let manifest = try await fetchManifest(
-                from: endpoint, includesPrereleases: application.acceptsPrereleases)
+            guard
+                let manifest = try await fetchManifest(
+                    from: endpoint, includesPrereleases: application.acceptsPrereleases)
+            else {
+                application.applyInstalledRelease()
+                return application
+            }
             let selectedPlatform = manifest.selectedPlatform()
             let releaseNotes: String?
             var notesURL = manifest.releaseNotesURL
@@ -199,8 +246,12 @@ struct TauriUpdateProvider: Sendable {
         }
 
         progress(.indeterminate("正在检查更新…"))
-        let manifest = try await fetchManifest(
-            from: endpoint, includesPrereleases: application.acceptsPrereleases)
+        guard
+            let manifest = try await fetchManifest(
+                from: endpoint, includesPrereleases: application.acceptsPrereleases)
+        else {
+            throw ProcessRunnerError.failed(status: 1, message: "更新源显示已是最新版本。")
+        }
         guard let platform = manifest.selectedPlatform() else {
             throw ProcessRunnerError.failed(status: 1, message: "更新源中没有兼容此 Mac 的安装包。")
         }
@@ -214,12 +265,20 @@ struct TauriUpdateProvider: Sendable {
         )
     }
 
+    /// Nil when a dynamic update server has nothing newer than the installed version.
     private func fetchManifest(from url: URL, includesPrereleases: Bool) async throws
-        -> TauriUpdateManifest
+        -> TauriUpdateManifest?
     {
-        guard let data = try await fetchData(url) else {
+        guard let response = try await fetchResponse(url) else {
             throw ProcessRunnerError.failed(status: 1, message: "无法读取 Tauri Updater 更新清单。")
         }
+        if response.statusCode == 204 {
+            return nil
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            throw ProcessRunnerError.failed(status: 1, message: "无法读取 Tauri Updater 更新清单。")
+        }
+        let data = response.data
         if let manifest = TauriUpdateManifest.parse(data) {
             return manifest
         }

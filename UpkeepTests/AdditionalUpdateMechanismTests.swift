@@ -145,6 +145,7 @@ final class AdditionalUpdateMechanismTests: XCTestCase, @unchecked Sendable {
             ("Clash Verge Ninja", .tauri, "github.com"),
             ("ReasonixStudio", .tauri, "dl.reasonix.io"),
             ("Reasonix", .tauri, "dl.reasonix.io"),
+            ("Cap", .tauri, "cdn.crabnebula.app"),
         ] {
             let url = URL(fileURLWithPath: "/Applications/\(name).app")
             guard FileManager.default.fileExists(atPath: url.path) else { continue }

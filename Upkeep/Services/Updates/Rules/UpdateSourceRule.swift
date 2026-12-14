@@ -134,7 +134,9 @@ struct PathList: Codable, Sendable, Equatable, ExpressibleByArrayLiteral,
 
 /// `{name}` placeholders in URL, repository and asset-prefix templates.
 enum UpdateSourceTemplate {
-    static let builtInPlaceholders: Set<String> = ["version", "build", "bundleIdentifier", "arch"]
+    static let builtInPlaceholders: Set<String> = [
+        "version", "build", "bundleIdentifier", "arch", "tauriArch",
+    ]
 
     static func placeholders(in template: String) -> [String] {
         var names: [String] = []
@@ -290,6 +292,8 @@ struct UpdateSourceRuleMatch: Sendable {
         values["build"] = build ?? version
         values["bundleIdentifier"] = bundleIdentifier
         values["arch"] = architecture == .arm64 ? "arm64" : "x64"
+        // Tauri's `{{arch}}`, which its dynamic update servers expect in the path.
+        values["tauriArch"] = architecture == .arm64 ? "aarch64" : "x86_64"
         return values
     }
 

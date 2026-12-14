@@ -80,7 +80,7 @@
 | --- | --- |
 | `electronBuilder` | Electron 应用的 `latest-mac.yml` |
 | `sparkle` | Sparkle 的 appcast |
-| `tauri` | Tauri 更新清单，或者列出各版本清单的 `versions.json` 目录 |
+| `tauri` | Tauri 更新清单、列出各版本清单的 `versions.json` 目录，或 Tauri 动态更新服务器（只返回一个安装包，已是最新时返回 204） |
 
 版本判断、安装包选择和校验，和自动识别到的同类应用完全一样。
 
@@ -108,6 +108,7 @@
 | `{build}` | 已安装的构建号 |
 | `{bundleIdentifier}` | 应用的 Bundle ID |
 | `{arch}` | 本机架构：`arm64` 或 `x64` |
+| `{tauriArch}` | 本机架构的 Tauri 写法：`aarch64` 或 `x86_64`，用于 Tauri 动态更新服务器的地址 |
 | `{latestVersion}` | 检查到的新版本号，仅用于 `releaseNotes` |
 | `{名称}` | `bundleIdentifierPattern` 中的命名分组，比如 `(?<slug>...)` |
 
