@@ -12,7 +12,6 @@ enum ApplicationPackageInstallerError: LocalizedError {
     case bundleIdentifierMismatch
     case invalidSignature
     case teamIdentifierMismatch
-    case packageInstallerUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -32,8 +31,6 @@ enum ApplicationPackageInstallerError: LocalizedError {
             return "更新包中的应用与当前安装的应用不一致。"
         case .invalidSignature:
             return "更新包的代码签名无效。"
-        case .packageInstallerUnavailable:
-            return "安装助手暂不可用，请在系统设置中允许 Upkeep 后重试。"
         case .teamIdentifierMismatch:
             return "更新包的开发者签名与当前应用不一致。"
         }
@@ -100,15 +97,11 @@ enum ApplicationPackageInstaller {
                 version: expectedVersion, buildVersion: expectedBuildVersion)
             try Task.checkCancellation()
             try await ApplicationProcess.quit(application)
-            switch PrivilegedPackageInstaller.installDownloadedPackage(
+            try PrivilegedPackageInstaller.installDeveloperPackage(
                 packageURL: package, applicationURL: application.applicationURL,
                 bundleIdentifier: application.bundleIdentifier,
                 version: expectedVersion, buildVersion: expectedBuildVersion, progress: progress)
-            {
-            case .installed: return
-            case .failed(let error): throw error
-            case .unavailable: throw ApplicationPackageInstallerError.packageInstallerUnavailable
-            }
+            return
         }
         progress(.indeterminate("正在解压…"))
         let signature = signatureRequirements(

@@ -3,8 +3,29 @@ import Foundation
 import UpkeepPrivilegedHelperProtocol
 
 final class PrivilegedHelper: NSObject, NSXPCListenerDelegate, UpkeepPrivilegedHelperProtocol {
-    private lazy var expectedClientRequirement: String? =
-        Self.hostApplicationURL().flatMap { CodeSignature.designatedRequirement(at: $0) }
+    // launchd can keep the helper alive across a host app update. Pin signed
+    // releases to their original requirement. A local build needs the freshly
+    // validated hash of the installed host for each new connection.
+    private static let clientIdentifier = "com.chengzhong.Upkeep"
+    private let localHostURL: URL?
+    private let pinnedRequirement: String?
+
+    init(hostURL: URL? = PrivilegedHelper.hostApplicationURL()) {
+        if let hostURL, CodeSignature.teamIdentifier(at: hostURL) != nil {
+            pinnedRequirement = CodeSignature.xpcRequirement(
+                at: hostURL, identifier: Self.clientIdentifier)
+            localHostURL = nil
+        } else {
+            pinnedRequirement = nil
+            localHostURL = hostURL
+        }
+        super.init()
+    }
+
+    var expectedClientRequirement: String? {
+        guard let localHostURL else { return pinnedRequirement }
+        return CodeSignature.xpcRequirement(at: localHostURL, identifier: Self.clientIdentifier)
+    }
 
     func run() {
         let listener = NSXPCListener(
@@ -40,6 +61,12 @@ final class PrivilegedHelper: NSObject, NSXPCListenerDelegate, UpkeepPrivilegedH
         applicationPath: String,
         withReply reply: @escaping (String?) -> Void
     ) {
+        guard geteuid() == 0, let connection = NSXPCConnection.current(),
+            PrivilegedTrashPolicy.isAdministrator(connection.effectiveUserIdentifier)
+        else {
+            reply("当前账户没有安装系统更新所需的管理员权限。")
+            return
+        }
         reply(
             Self.installAppStorePackage(
                 packagePath: packagePath,

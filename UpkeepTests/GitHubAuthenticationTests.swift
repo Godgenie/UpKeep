@@ -165,12 +165,28 @@ final class GitHubAccountTests: XCTestCase {
         XCTAssertEqual(account.authorizationToken(), "test-token")
         XCTAssertEqual(storage.credential?.login, "octocat")
         let restored = GitHubAccount(credentialStore: storage.store, client: transport.client)
+        await restored.restoreSavedAccount().value
         XCTAssertEqual(restored.login, "octocat")
         XCTAssertEqual(restored.authorizationToken(), "test-token")
         try restored.disconnect()
         XCTAssertFalse(restored.isConnected)
         XCTAssertNil(restored.authorizationToken())
         XCTAssertNil(storage.credential)
+    }
+
+    func testDelayedRestoreDoesNotUndoDisconnectOrReadOnMainThread() async throws {
+        let store = GitHubCredentialStore(
+            load: {
+                XCTAssertFalse(Thread.isMainThread)
+                return GitHubCredential(token: "prior", login: "previous", expiresAt: nil)
+            },
+            save: { _ in }, delete: {})
+        let account = GitHubAccount(credentialStore: store)
+        let pending = account.restoreSavedAccount()
+        try account.disconnect()
+        await pending.value
+        XCTAssertFalse(account.isConnected)
+        XCTAssertNil(account.authorizationToken())
     }
 
     func testKeychainSaveFailureDoesNotPublishAConnectedAccount() async {
@@ -205,25 +221,27 @@ final class GitHubAccountTests: XCTestCase {
         XCTAssertFalse(account.isConnected)
     }
 
-    func testExpiredTokenIsNeverUsedAndPromptsReconnection() {
+    func testExpiredTokenIsNeverUsedAndPromptsReconnection() async {
         let credential = GitHubCredential(
             token: "expired-token", login: "octocat", expiresAt: Date(timeIntervalSince1970: 999))
         let storage = CredentialStorage(credential: credential)
         let transport = AuthenticationTransport(responses: [])
         let account = GitHubAccount(credentialStore: storage.store, client: transport.client)
+        await account.restoreSavedAccount().value
         XCTAssertEqual(account.login, "octocat")
         XCTAssertFalse(account.isConnected)
         XCTAssertTrue(account.requiresReconnection)
         XCTAssertNil(account.authorizationToken())
     }
 
-    func testTokenExpiresWhileAppIsRunning() {
+    func testTokenExpiresWhileAppIsRunning() async {
         let storage = CredentialStorage(
             credential: GitHubCredential(
                 token: "test-token", login: "octocat", expiresAt: Date(timeIntervalSince1970: 1_005)
             ))
         let transport = AuthenticationTransport(responses: [])
         let account = GitHubAccount(credentialStore: storage.store, client: transport.client)
+        await account.restoreSavedAccount().value
         XCTAssertTrue(account.isConnected)
         transport.advance(by: 6)
         XCTAssertNil(account.authorizationToken())
@@ -236,6 +254,7 @@ final class GitHubAccountTests: XCTestCase {
         )
         let transport = AuthenticationTransport(responses: [["login": "octocat"]])
         let account = GitHubAccount(credentialStore: storage.store, client: transport.client)
+        await account.restoreSavedAccount().value
         try await account.connect(with: GitHubAccessToken(value: "new-token", expiresAt: nil))
         account.reject(token: "old-token")
         XCTAssertEqual(account.authorizationToken(), "new-token")
@@ -243,16 +262,18 @@ final class GitHubAccountTests: XCTestCase {
         XCTAssertTrue(account.requiresReconnection)
         XCTAssertNil(account.authorizationToken())
         let restored = GitHubAccount(credentialStore: storage.store, client: transport.client)
+        await restored.restoreSavedAccount().value
         XCTAssertTrue(restored.requiresReconnection)
         XCTAssertNil(restored.authorizationToken())
     }
 
-    func testDisconnectFailureKeepsExistingCredentialVisible() {
+    func testDisconnectFailureKeepsExistingCredentialVisible() async {
         let credential = GitHubCredential(token: "test-token", login: "octocat", expiresAt: nil)
         let store = GitHubCredentialStore(
             load: { credential }, save: { _ in },
             delete: { throw GitHubAuthenticationError.credentialStorage })
         let account = GitHubAccount(credentialStore: store)
+        await account.restoreSavedAccount().value
         XCTAssertThrowsError(try account.disconnect())
         XCTAssertTrue(account.isConnected)
         XCTAssertEqual(account.authorizationToken(), "test-token")

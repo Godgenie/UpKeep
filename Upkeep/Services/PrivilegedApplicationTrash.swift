@@ -31,11 +31,12 @@ enum PrivilegedApplicationTrash {
     private static func prepareHelper() async throws -> Bool {
         try await Task.detached(priority: .userInitiated) {
             guard PrivilegedTrashPolicy.isAdministrator(geteuid()) else { return false }
-            return try PrivilegedPackageInstaller.withRegisteredHelper {
-                try request { proxy, reply in
-                    proxy.canTrashApplications { reply(.success($0)) }
+            guard PrivilegedHelperConnection.isBundled else { return false }
+            return try PrivilegedHelperConnection.withConnection { helper in
+                try helper.request(timeout: 15, timeoutError: .unreachable) { proxy, reply in
+                    proxy.canTrashApplications(withReply: reply)
                 }
-            } ?? false
+            }
         }.value
     }
 
@@ -70,18 +71,9 @@ enum PrivilegedApplicationTrash {
     private static func moveUsingHelper(_ urls: [URL]) async throws {
         try await Task.detached(priority: .userInitiated) {
             try prepareTrashDirectory()
-            let moved = try PrivilegedPackageInstaller.withRegisteredHelper {
-                try request { proxy, reply in
-                    proxy.trashApplications(paths: urls.map(\.path)) { message in
-                        if let message {
-                            reply(.failure(failure(message)))
-                        } else {
-                            reply(.success(true))
-                        }
-                    }
-                }
+            try request { proxy, reply in
+                proxy.trashApplications(paths: urls.map(\.path), withReply: reply)
             }
-            guard moved == true else { throw failure("卸载助手不可用，请重新启动 Upkeep 后再试。") }
         }.value
     }
 
@@ -90,17 +82,11 @@ enum PrivilegedApplicationTrash {
     static func stopLaunchDaemons(of applicationURL: URL) async throws -> Bool {
         try await Task.detached(priority: .userInitiated) {
             guard PrivilegedTrashPolicy.isAdministrator(geteuid()) else { return false }
-            return try PrivilegedPackageInstaller.withRegisteredHelper {
-                try request { proxy, reply in
-                    proxy.stopLaunchDaemons(applicationPath: applicationURL.path) { message in
-                        if let message {
-                            reply(.failure(failure(message)))
-                        } else {
-                            reply(.success(true))
-                        }
-                    }
-                }
-            } ?? false
+            guard PrivilegedHelperConnection.isBundled else { return false }
+            try request { proxy, reply in
+                proxy.stopLaunchDaemons(applicationPath: applicationURL.path, withReply: reply)
+            }
+            return true
         }.value
     }
 
@@ -124,35 +110,14 @@ enum PrivilegedApplicationTrash {
     }
 
     private static func request(
-        _ send: (
-            UpkeepPrivilegedHelperProtocol, @escaping @Sendable (Result<Bool, NSError>) -> Void
-        ) ->
-            Void
-    ) throws -> Bool {
-        let reply = PrivilegedHelperReply<Result<Bool, NSError>>()
-        return try PrivilegedHelperConnection.withConnection(configure: { connection in
-            connection.invalidationHandler = {
-                reply.resolve(.failure(failure("卸载助手连接已断开，请重新启动 Upkeep 后再试。")))
+        _ send: (UpkeepPrivilegedHelperProtocol, @escaping @Sendable (String?) -> Void) -> Void
+    ) throws {
+        try PrivilegedHelperConnection.withConnection { helper in
+            if let message = try helper.request(
+                timeout: 15, timeoutError: .failed("卸载助手未及时返回结果，请检查应用是否仍在原位置。"), send)
+            {
+                throw failure(message)
             }
-            connection.interruptionHandler = {
-                reply.resolve(.failure(failure("卸载助手连接中断，请检查应用是否仍在原位置。")))
-            }
-        }) { connection in
-            guard
-                let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-                    reply.resolve(.failure(error as NSError))
-                }) as? UpkeepPrivilegedHelperProtocol
-            else {
-                throw failure("无法连接卸载助手。")
-            }
-            send(proxy) { reply.resolve($0) }
-            return try reply.wait(
-                timeout: 15,
-                otherwise: .failure(
-                    failure(
-                        "卸载助手未及时返回结果，请检查应用是否仍在原位置后再试。"
-                    ))
-            ).get()
         }
     }
 

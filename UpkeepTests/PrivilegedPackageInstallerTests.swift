@@ -1,253 +1,44 @@
 import Foundation
+import LocalAuthentication
+import Security
+import ServiceManagement
+import UpkeepPrivilegedHelperProtocol
 import XCTest
 
 @testable import Upkeep
 
 final class PrivilegedPackageInstallerTests: XCTestCase {
-    func testRegistrationFingerprintIncludesLaunchConfigurationAndApplicationLocation() {
-        let helper = Data("signed helper".utf8)
-        let original = PrivilegedPackageInstaller.registrationFingerprint(
-            helperData: helper, launchDaemonData: Data("old plist".utf8),
-            applicationPath: "/Applications/Upkeep.app"
-        )
-        let changedPlist = PrivilegedPackageInstaller.registrationFingerprint(
-            helperData: helper, launchDaemonData: Data("new plist".utf8),
-            applicationPath: "/Applications/Upkeep.app"
-        )
-        let movedApp = PrivilegedPackageInstaller.registrationFingerprint(
-            helperData: helper, launchDaemonData: Data("old plist".utf8),
-            applicationPath: "/Users/example/Applications/Upkeep.app"
-        )
-        XCTAssertNotEqual(original, changedPlist)
-        XCTAssertNotEqual(original, movedApp)
-    }
-
-    func testRegistrationIsUnavailableWithoutBundledHelper() {
-        let state = RegistrationState(status: .disabled)
-
-        let result = PrivilegedPackageInstaller.registerBundledHelper(
-            using: state.dependencies(helperExists: false)
-        )
-
-        guard case .unavailable = result else {
-            return XCTFail("Expected unavailable registration result")
+    func testLocalXPCRequirementRejectsAnotherBinaryWithSameIdentifier() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let peers = try ["true", "false"].map { name in
+            let binary = folder.appendingPathComponent(name)
+            try FileManager.default.copyItem(
+                at: URL(fileURLWithPath: "/usr/bin/" + name), to: binary)
+            _ = try ProcessRunner.blockingRun(
+                executableURL: URL(fileURLWithPath: "/usr/bin/codesign"),
+                arguments: [
+                    "--force", "--sign", "-", "--identifier", "test.peer",
+                    "--requirements", "=designated => identifier \"test.peer\"", binary.path,
+                ])
+            return binary
         }
-        XCTAssertEqual(state.registerCallCount, 0)
-    }
-
-    func testRegistersBundledHelperAndPersistsFingerprint() {
-        let state = RegistrationState(status: .disabled)
-
-        let result = PrivilegedPackageInstaller.registerBundledHelper(
-            using: state.dependencies()
-        )
-
-        guard case .enabled = result else {
-            return XCTFail("Expected enabled registration result")
+        XCTAssertEqual(
+            CodeSignature.designatedRequirement(at: peers[0]),
+            CodeSignature.designatedRequirement(at: peers[1]))
+        let expression = try XCTUnwrap(CodeSignature.xpcRequirement(at: peers[0]))
+        var requirement: SecRequirement?
+        XCTAssertEqual(
+            SecRequirementCreateWithString(expression as CFString, [], &requirement), errSecSuccess)
+        let rule = try XCTUnwrap(requirement)
+        for (index, binary) in peers.enumerated() {
+            var code: SecStaticCode?
+            XCTAssertEqual(SecStaticCodeCreateWithPath(binary as CFURL, [], &code), errSecSuccess)
+            let status = SecStaticCodeCheckValidity(try XCTUnwrap(code), [], rule)
+            XCTAssertEqual(status == errSecSuccess, index == 0)
         }
-        XCTAssertEqual(state.registerCallCount, 1)
-        XCTAssertEqual(state.unregisterCallCount, 0)
-        XCTAssertEqual(state.registeredFingerprint, "new-fingerprint")
-    }
-
-    func testKeepsEnabledHelperWhenFingerprintIsUnchanged() {
-        let state = RegistrationState(
-            status: .enabled,
-            registeredFingerprint: "new-fingerprint"
-        )
-
-        let result = PrivilegedPackageInstaller.registerBundledHelper(
-            using: state.dependencies()
-        )
-
-        guard case .enabled = result else {
-            return XCTFail("Expected enabled registration result")
-        }
-        XCTAssertEqual(state.registerCallCount, 0)
-        XCTAssertEqual(state.unregisterCallCount, 0)
-    }
-
-    func testReRegistersEnabledHelperWhenFingerprintChanges() {
-        let state = RegistrationState(
-            status: .enabled,
-            registeredFingerprint: "old-fingerprint"
-        )
-
-        let result = PrivilegedPackageInstaller.registerBundledHelper(
-            using: state.dependencies()
-        )
-
-        guard case .enabled = result else {
-            return XCTFail("Expected enabled registration result")
-        }
-        XCTAssertEqual(state.unregisterCallCount, 1)
-        XCTAssertEqual(state.registerCallCount, 1)
-        XCTAssertEqual(state.registeredFingerprint, "new-fingerprint")
-    }
-
-    func testReportsSystemApprovalRequirement() {
-        let state = RegistrationState(status: .requiresApproval)
-
-        let result = PrivilegedPackageInstaller.registerBundledHelper(
-            using: state.dependencies()
-        )
-
-        let error = try? XCTUnwrap(result.error)
-        XCTAssertEqual(error?.code, 5)
-        XCTAssertTrue(error?.localizedDescription.contains("后台项目") == true)
-        XCTAssertNil(state.registeredFingerprint)
-        XCTAssertEqual(state.registerCallCount, 0)
-    }
-
-    func testReportsUnregisterFailureDuringHelperReplacement() {
-        let expected = NSError(
-            domain: "test",
-            code: 91,
-            userInfo: [NSLocalizedDescriptionKey: "unregister failed"]
-        )
-        let state = RegistrationState(
-            status: .enabled,
-            registeredFingerprint: "old-fingerprint",
-            unregisterError: expected
-        )
-
-        let result = PrivilegedPackageInstaller.registerBundledHelper(
-            using: state.dependencies()
-        )
-
-        let error = try? XCTUnwrap(result.error)
-        XCTAssertEqual(error?.code, 1)
-        XCTAssertTrue(error?.localizedDescription.contains("unregister failed") == true)
-        XCTAssertEqual(state.registerCallCount, 0)
-    }
-
-    func testReportsTimeoutWhenHelperUnregisterNeverReplies() {
-        let state = RegistrationState(
-            status: .enabled,
-            registeredFingerprint: "old-fingerprint",
-            shouldReplyToUnregister: false
-        )
-
-        let result = PrivilegedPackageInstaller.registerBundledHelper(
-            using: state.dependencies(),
-            unregisterTimeout: 0
-        )
-
-        let error = try? XCTUnwrap(result.error)
-        XCTAssertEqual(error?.code, 6)
-        XCTAssertTrue(error?.localizedDescription.contains("超时") == true)
-        XCTAssertEqual(state.registerCallCount, 0)
-    }
-
-    func testReportsRegisterFailure() {
-        let expected = NSError(
-            domain: "test",
-            code: 92,
-            userInfo: [NSLocalizedDescriptionKey: "register failed"]
-        )
-        let state = RegistrationState(status: .disabled, registerError: expected)
-
-        let result = PrivilegedPackageInstaller.registerBundledHelper(
-            using: state.dependencies()
-        )
-
-        let error = try? XCTUnwrap(result.error)
-        XCTAssertEqual(error?.code, 1)
-        XCTAssertTrue(error?.localizedDescription.contains("register failed") == true)
-    }
-    func testRepairsUnreachableHelperEvenWhenFingerprintIsUnchanged() {
-        let state = RegistrationState(
-            status: .enabled, registeredFingerprint: "new-fingerprint", reachability: [false, true]
-        )
-        let result = PrivilegedPackageInstaller.registerBundledHelper(using: state.dependencies())
-        guard case .enabled = result else { return XCTFail("Expected repaired registration") }
-        XCTAssertEqual(state.unregisterCallCount, 1)
-        XCTAssertEqual(state.registerCallCount, 1)
-        XCTAssertEqual(state.probeCallCount, 2)
-    }
-
-    func testFailedRepairStopsAfterOneAttempt() {
-        let state = RegistrationState(
-            status: .enabled, registeredFingerprint: "new-fingerprint", reachability: [false]
-        )
-        let result = PrivilegedPackageInstaller.registerBundledHelper(using: state.dependencies())
-        XCTAssertEqual(result.error?.code, 7)
-        XCTAssertEqual(state.unregisterCallCount, 1)
-        XCTAssertEqual(state.registerCallCount, 1)
-        XCTAssertEqual(state.probeCallCount, 2)
-    }
-
-    func testUnreachableReplacementDoesNotPersistNewFingerprint() {
-        let state = RegistrationState(
-            status: .enabled, registeredFingerprint: "old-fingerprint", reachability: [false]
-        )
-        let result = PrivilegedPackageInstaller.registerBundledHelper(using: state.dependencies())
-        XCTAssertEqual(result.error?.code, 7)
-        XCTAssertEqual(state.registeredFingerprint, "old-fingerprint")
-        XCTAssertEqual(state.probeCallCount, 1)
-    }
-
-    func testFreshRegistrationMustAnswerBeforeItIsMarkedReady() {
-        let state = RegistrationState(status: .disabled, reachability: [false])
-        let result = PrivilegedPackageInstaller.registerBundledHelper(using: state.dependencies())
-        XCTAssertEqual(result.error?.code, 7)
-        XCTAssertNil(state.registeredFingerprint)
-    }
-
-    func testUnresponsiveConnectionDoesNotSubmitAnInstallation() {
-        var installed = false
-        let result = PrivilegedPackageInstaller.sendInstallRequest(
-            using: PrivilegedHelperConnectionDependencies(
-                ping: { _ in }, install: { _ in installed = true }
-            ),
-            connectionTimeout: 0
-        )
-        guard case .failed(let error) = result else {
-            return XCTFail("Expected connection failure")
-        }
-        XCTAssertEqual(error.code, 7)
-        XCTAssertFalse(installed)
-    }
-
-    func testRejectedConnectionDoesNotSubmitAnInstallation() {
-        let result = PrivilegedPackageInstaller.sendInstallRequest(
-            using: PrivilegedHelperConnectionDependencies(
-                ping: { $0(false) }, install: { _ in XCTFail("Must not install") }
-            )
-        )
-        guard case .failed(let error) = result else {
-            return XCTFail("Expected connection failure")
-        }
-        XCTAssertEqual(error.code, 7)
-    }
-
-    func testConnectedHelperInstallsExactlyOnce() {
-        var installs = 0
-        let result = PrivilegedPackageInstaller.sendInstallRequest(
-            using: PrivilegedHelperConnectionDependencies(
-                ping: { $0(true) },
-                install: { reply in
-                    installs += 1
-                    reply(.installed)
-                }
-            )
-        )
-        guard case .installed = result else { return XCTFail("Expected installation") }
-        XCTAssertEqual(installs, 1)
-    }
-
-    func testInstallationTimeoutReportsUncertainOutcomeWithoutRetrying() {
-        var installs = 0
-        let result = PrivilegedPackageInstaller.sendInstallRequest(
-            using: PrivilegedHelperConnectionDependencies(
-                ping: { $0(true) }, install: { _ in installs += 1 }
-            ),
-            installationTimeout: 0
-        )
-        guard case .failed(let error) = result else { return XCTFail("Expected timeout") }
-        XCTAssertEqual(error.code, 2)
-        XCTAssertTrue(error.localizedDescription.contains("尚未确认"))
-        XCTAssertEqual(installs, 1)
     }
 
     func testLateReplyCannotReplaceTimeout() {
@@ -263,72 +54,216 @@ final class PrivilegedPackageInstallerTests: XCTestCase {
         reply.resolve(false)
         XCTAssertTrue(reply.wait(timeout: 0, otherwise: false))
     }
+    func testEnabledServiceUsesOneConnectionWithoutRefreshingRegistration() throws {
+        let service = TestService(.enabled)
+        XCTAssertEqual(try service.connect(), 1)
+        XCTAssertEqual(service.events, ["ping"])
+    }
 
-}
+    func testNewRegistrationWaitsForApprovalWithoutConnecting() {
+        let service = TestService(.notRegistered)
+        service.afterRegistration = .requiresApproval
+        XCTAssertThrowsError(try service.connect()) {
+            XCTAssertEqual($0 as? PrivilegedHelperError, .approvalRequired)
+        }
+        XCTAssertEqual(service.events, ["register"])
+    }
 
-extension PrivilegedHelperRegistrationResult {
-    fileprivate var error: NSError? {
-        guard case .failed(let error) = self else { return nil }
-        return error
+    func testDeniedRegistrationStillOffersLoginItemsWhenStatusIsNotRegistered() {
+        for error in [
+            NSError(domain: SMAppServiceErrorDomain, code: Int(EPERM)),
+            NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM)),
+            NSError(domain: SMAppServiceErrorDomain, code: Int(kSMErrorLaunchDeniedByUser)),
+        ] {
+            let service = TestService(.notRegistered)
+            service.registerError = error
+            XCTAssertThrowsError(try service.connect()) {
+                XCTAssertEqual($0 as? PrivilegedHelperError, .approvalRequired)
+            }
+            XCTAssertEqual(service.events, ["register"])
+        }
+    }
+
+    func testRegistrationSignatureFailureIsNotReportedAsMissingApproval() {
+        let service = TestService(.notRegistered)
+        service.registerError = NSError(
+            domain: SMAppServiceErrorDomain, code: Int(kSMErrorInvalidSignature))
+        XCTAssertThrowsError(try service.connect()) {
+            XCTAssertEqual(($0 as NSError).code, Int(kSMErrorInvalidSignature))
+        }
+        XCTAssertEqual(service.events, ["register"])
+    }
+
+    func testDisabledServiceIsNeverSilentlyReRegistered() {
+        let service = TestService(.requiresApproval)
+        XCTAssertThrowsError(try service.connect()) {
+            XCTAssertEqual($0 as? PrivilegedHelperError, .approvalRequired)
+        }
+        XCTAssertTrue(service.events.isEmpty)
+    }
+
+    func testExplicitRepairReplacesPendingRegistrationAndRespectsSystemDecision() {
+        let service = TestService(.requiresApproval)
+        service.afterRegistration = .requiresApproval
+        XCTAssertThrowsError(try service.connect(repair: true)) {
+            XCTAssertEqual($0 as? PrivilegedHelperError, .approvalRequired)
+        }
+        XCTAssertEqual(service.events, ["unregister", "register"])
+    }
+
+    func testMissingServiceIsNotRegistered() {
+        let service = TestService(.notFound)
+        XCTAssertThrowsError(try service.connect()) {
+            XCTAssertEqual($0 as? PrivilegedHelperError, .missing)
+        }
+        XCTAssertTrue(service.events.isEmpty)
+    }
+
+    func testFailedHandshakeDoesNotDisableTheServiceOrRetryRegistration() throws {
+        let service = TestService(.enabled)
+        service.failures = 1
+        XCTAssertThrowsError(try service.connect()) {
+            XCTAssertEqual($0 as? PrivilegedHelperError, .unreachable)
+        }
+        XCTAssertEqual(service.events, ["ping"])
+        XCTAssertEqual(try service.connect(), 2)
+        XCTAssertEqual(service.events, ["ping", "ping"])
+    }
+
+    func testFailedRepairDoesNotLoop() {
+        let service = TestService(.enabled)
+        service.failures = 1
+        XCTAssertThrowsError(try service.connect(repair: true))
+        XCTAssertEqual(service.events, ["unregister", "register", "ping"])
+    }
+
+    func testApprovalRevokedDuringHandshakePreventsRepair() {
+        let service = TestService(.enabled)
+        service.revokeOnPing = true
+        XCTAssertThrowsError(try service.connect()) {
+            XCTAssertEqual($0 as? PrivilegedHelperError, .approvalRequired)
+        }
+        XCTAssertEqual(service.events, ["ping"])
+    }
+
+    func testUnregisterTimeoutPreventsRegistration() {
+        let service = TestService(.enabled)
+        service.unregisterError = .unregisterTimeout
+        XCTAssertThrowsError(try service.connect(repair: true))
+        XCTAssertEqual(service.events, ["unregister"])
+    }
+
+    func testInstallRequiresFreshTouchIDAndHidesPasswordFallback() throws {
+        let context = TestContext()
+        try PrivilegedPackageInstaller.authenticate(reason: "安装测试", context: context)
+        XCTAssertEqual(
+            context.policies,
+            [
+                .deviceOwnerAuthenticationWithBiometrics, .deviceOwnerAuthenticationWithBiometrics,
+            ])
+        XCTAssertEqual(context.localizedFallbackTitle, "")
+        XCTAssertEqual(context.touchIDAuthenticationAllowableReuseDuration, 0)
+        XCTAssertEqual(context.reason, "安装测试")
+        XCTAssertTrue(context.invalidated)
+    }
+
+    func testMissingOrLockedBiometricsNeverRequestPassword() {
+        for code in [LAError.Code.biometryNotAvailable, .biometryLockout, .biometryNotEnrolled] {
+            let context = TestContext()
+            context.unavailable = code
+            XCTAssertThrowsError(
+                try PrivilegedPackageInstaller.authenticate(reason: "测试", context: context))
+            XCTAssertEqual(context.policies, [.deviceOwnerAuthenticationWithBiometrics])
+            XCTAssertTrue(context.invalidated)
+        }
+    }
+
+    func testRejectedAuthenticationIsTerminal() {
+        for code in [
+            LAError.Code.userCancel, .appCancel, .userFallback, .authenticationFailed,
+            .systemCancel,
+        ] {
+            let context = TestContext()
+            context.rejection = code
+            XCTAssertThrowsError(
+                try PrivilegedPackageInstaller.authenticate(reason: "测试", context: context))
+            XCTAssertEqual(
+                context.policies,
+                Array(repeating: .deviceOwnerAuthenticationWithBiometrics, count: 2))
+            XCTAssertTrue(context.invalidated)
+        }
+    }
+
+    func testAuthenticationTimeoutInvalidatesContext() {
+        let context = TestContext()
+        context.skipReply = true
+        XCTAssertThrowsError(
+            try PrivilegedPackageInstaller.authenticate(reason: "测试", context: context, timeout: 0))
+        XCTAssertTrue(context.invalidated)
     }
 }
 
-private final class RegistrationState {
-    var status: PrivilegedHelperServiceStatus
-    var registeredFingerprint: String?
-    var registerCallCount = 0
-    var unregisterCallCount = 0
-    let unregisterError: Error?
-    let shouldReplyToUnregister: Bool
-    let registerError: Error?
-    var reachability: [Bool]
-    var probeCallCount = 0
+private final class TestService {
+    var status: SMAppService.Status
+    var events: [String] = []
+    var afterRegistration: SMAppService.Status = .enabled
+    var failures = 0
+    var revokeOnPing = false
+    var registerError: NSError?
+    var unregisterError: PrivilegedHelperError?
+    var connections = 0
 
-    init(
-        status: PrivilegedHelperServiceStatus,
-        registeredFingerprint: String? = nil,
-        unregisterError: Error? = nil,
-        shouldReplyToUnregister: Bool = true,
-        registerError: Error? = nil,
-        reachability: [Bool] = [true]
-    ) {
-        self.status = status
-        self.registeredFingerprint = registeredFingerprint
-        self.unregisterError = unregisterError
-        self.shouldReplyToUnregister = shouldReplyToUnregister
-        self.registerError = registerError
-        self.reachability = reachability
-    }
+    init(_ status: SMAppService.Status) { self.status = status }
 
-    func dependencies(
-        helperExists: Bool = true
-    ) -> PrivilegedHelperRegistrationDependencies {
-        PrivilegedHelperRegistrationDependencies(
-            bundledLaunchDaemonPlistExists: helperExists,
-            bundledHelperFingerprint: helperExists ? "new-fingerprint" : nil,
-            registeredFingerprint: { self.registeredFingerprint },
-            setRegisteredFingerprint: { self.registeredFingerprint = $0 },
-            serviceStatus: { self.status },
-            unregister: { completion in
-                self.unregisterCallCount += 1
-                guard self.shouldReplyToUnregister else { return }
-                if self.unregisterError == nil {
-                    self.status = .disabled
-                }
-                completion(self.unregisterError)
+    func connect(repair: Bool = false) throws -> Int {
+        try PrivilegedHelperConnection.connect(
+            repair: repair, status: { status },
+            unregister: {
+                events.append("unregister")
+                if let unregisterError { throw unregisterError }
+                status = .notRegistered
             },
             register: {
-                self.registerCallCount += 1
-                if let registerError = self.registerError {
-                    throw registerError
-                }
-                self.status = .enabled
+                events.append("register")
+                if let registerError { throw registerError }
+                status = afterRegistration
             },
-            isReachable: {
-                self.probeCallCount += 1
-                if self.reachability.count > 1 { return self.reachability.removeFirst() }
-                return self.reachability.first ?? false
-            }
-        )
+            handshake: {
+                connections += 1
+                events.append("ping")
+                if revokeOnPing { status = .requiresApproval }
+                guard !revokeOnPing, connections > failures else {
+                    throw PrivilegedHelperError.unreachable
+                }
+                return connections
+            })
     }
+}
+
+private final class TestContext: LAContext, @unchecked Sendable {
+    var unavailable: LAError.Code?
+    var rejection: LAError.Code?
+    var skipReply = false
+    var invalidated = false
+    var policies: [LAPolicy] = []
+    var reason: String?
+
+    override var biometryType: LABiometryType { .touchID }
+
+    override func canEvaluatePolicy(_ policy: LAPolicy, error: NSErrorPointer) -> Bool {
+        policies.append(policy)
+        if let unavailable { error?.pointee = LAError(unavailable) as NSError }
+        return unavailable == nil
+    }
+
+    override func evaluatePolicy(
+        _ policy: LAPolicy, localizedReason: String,
+        reply: @escaping @Sendable (Bool, Error?) -> Void
+    ) {
+        policies.append(policy)
+        reason = localizedReason
+        if !skipReply { reply(rejection == nil, rejection.map { LAError($0) }) }
+    }
+
+    override func invalidate() { invalidated = true }
 }

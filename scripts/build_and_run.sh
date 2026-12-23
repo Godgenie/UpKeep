@@ -108,17 +108,11 @@ write_helper_plist() {
   <string>$HELPER_LABEL</string>
   <key>BundleProgram</key>
   <string>Contents/MacOS/$HELPER_NAME</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$HELPER_NAME</string>
-  </array>
   <key>MachServices</key>
   <dict>
     <key>$HELPER_LABEL</key>
     <true/>
   </dict>
-  <key>RunAtLoad</key>
-  <true/>
 </dict>
 </plist>
 PLIST
@@ -142,42 +136,30 @@ codesign_item() {
   local path="$1"
   local identifier="$2"
   local identity="$3"
-  local requirements="${4:-}"
-  shift 4 || true
-
-  local args=(--force --sign)
-  if [[ -z "$identity" || "$identity" == "-" ]]; then
-    args+=(-)
-  else
-    args+=("$identity")
-  fi
-  args+=(--identifier "$identifier")
-  if [[ -n "$requirements" ]]; then
-    args+=(--requirements "$requirements")
-  fi
-  args+=("$@")
-  codesign "${args[@]}" "$path"
+  shift 3
+  codesign --force --sign "$identity" --identifier "$identifier" "$@" "$path"
 }
 
 sign_bundle() {
-  local identity="${1:-}"
+  local identity="${1:--}"
   local hardened="${2:-0}"
-  if [[ -z "$identity" || "$identity" == "-" ]]; then
-    echo "==> 使用带固定要求的 Ad-hoc 签名"
-    codesign_item "$HELPER_BINARY" "$HELPER_LABEL" "-" \
-      "=designated => identifier \"$HELPER_LABEL\""
-    codesign_item "$APP_BUNDLE" "$BUNDLE_ID" "-" \
-      "=designated => identifier \"$BUNDLE_ID\""
+  if [[ "$identity" == "-" ]]; then
+    echo "==> 使用 Ad-hoc 签名"
   else
     echo "==> 使用代码签名：$identity"
-    # macOS Bash 3.2 treats an empty array as unset under `set -u`.
-    if [[ "$hardened" == "1" ]]; then
-      codesign_item "$HELPER_BINARY" "$HELPER_LABEL" "$identity" "" --options runtime --timestamp
-      codesign_item "$APP_BUNDLE" "$BUNDLE_ID" "$identity" "" --options runtime --timestamp
-    else
-      codesign_item "$HELPER_BINARY" "$HELPER_LABEL" "$identity" ""
-      codesign_item "$APP_BUNDLE" "$BUNDLE_ID" "$identity" ""
-    fi
+  fi
+  if [[ "$identity" == "-" ]]; then
+    # Preserve the app's local signing identity across development builds.
+    # XPC separately pins ad-hoc peers to the code hash of the installed binary.
+    codesign_item "$HELPER_BINARY" "$HELPER_LABEL" "-"
+    codesign_item "$APP_BUNDLE" "$BUNDLE_ID" "-" --requirements \
+      "=designated => identifier \"$BUNDLE_ID\""
+  elif [[ "$hardened" == "1" ]]; then
+    codesign_item "$HELPER_BINARY" "$HELPER_LABEL" "$identity" --options runtime --timestamp
+    codesign_item "$APP_BUNDLE" "$BUNDLE_ID" "$identity" --options runtime --timestamp
+  else
+    codesign_item "$HELPER_BINARY" "$HELPER_LABEL" "$identity"
+    codesign_item "$APP_BUNDLE" "$BUNDLE_ID" "$identity"
   fi
 
   codesign --verify --strict --verbose=2 "$HELPER_BINARY"

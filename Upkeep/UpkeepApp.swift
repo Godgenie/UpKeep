@@ -6,18 +6,20 @@ struct UpkeepApp: App {
     private let applicationIconClient = ApplicationIconClient.live()
     @State private var githubAccount = GitHubAccount.shared
 
+    init() {
+        // Run once per launch, independently of window creation and account loading.
+        Task.detached(priority: .utility) {
+            PrivilegedHelperConnection.prepareIfBundled()
+            UpdateWorkingDirectory.removeAbandoned()
+        }
+    }
+
     var body: some Scene {
         WindowGroup("Upkeep") {
             UpkeepRootView()
                 .frame(minWidth: 880, minHeight: 560)
                 .environment(\.applicationIconClient, applicationIconClient)
                 .environment(githubAccount)
-                .task {
-                    await Task.detached(priority: .utility) {
-                        PrivilegedPackageInstaller.prepareIfBundled()
-                        UpdateWorkingDirectory.removeAbandoned()
-                    }.value
-                }
         }
         .defaultSize(width: 1160, height: 760)
         .windowResizability(.contentMinSize)

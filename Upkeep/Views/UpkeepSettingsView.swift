@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 
 struct UpkeepSettingsView: View {
@@ -64,6 +65,7 @@ struct UpkeepSettingsView: View {
                     let clamped = min(max(value, range.lowerBound), range.upperBound)
                     if clamped != value { concurrentUpdates = clamped }
                 }
+                AppStoreAuthorizationRow()
             } header: {
                 Text("更新")
             } footer: {
@@ -154,6 +156,57 @@ struct UpkeepSettingsView: View {
             errorMessage = nil
         } catch {
             errorMessage = GitHubAuthenticationError.presentable(error)
+        }
+    }
+}
+
+private struct AppStoreAuthorizationRow: View {
+    @State private var checking = false
+    @State private var message: String?
+    @State private var needsSetup = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent("App Store 安装授权") {
+                if checking {
+                    ProgressView().controlSize(.small)
+                } else {
+                    if needsSetup {
+                        Button("打开登录项…") { SMAppService.openSystemSettingsLoginItems() }
+                        Button("重新注册助手") { check(repair: true) }
+                            .help("移除旧的安装助手注册并重新申请，可能需要在系统设置中再次允许。")
+                    }
+                    Button("测试触控 ID") { check(repair: false) }
+                        .help("连接安装助手并请求一次指纹验证，不会安装应用。")
+                }
+            }
+            if let message {
+                Text(message).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func check(repair: Bool) {
+        checking = true
+        message = nil
+        Task {
+            defer { checking = false }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    if repair {
+                        try PrivilegedHelperConnection.withConnection(repair: true) { _ in }
+                    } else {
+                        try PrivilegedPackageInstaller.checkAppStoreAuthorization()
+                    }
+                }.value
+                needsSetup = false
+                message = repair ? "安装助手已重新连接，可以测试触控 ID。" : "安装助手已连接，触控 ID 验证通过。"
+            } catch {
+                let failure = error as? PrivilegedHelperError
+                needsSetup = failure == .approvalRequired || failure == .unreachable
+                message = error.localizedDescription
+            }
         }
     }
 }

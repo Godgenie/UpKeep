@@ -18,6 +18,24 @@ public enum CodeSignature {
         return information(for: code)?[kSecCodeInfoTeamIdentifier as String] as? String
     }
 
+    /// A local build's designated requirement can be just its identifier.
+    /// Only trust the actual bundled executable when no signing team is present.
+    public static func xpcRequirement(at url: URL, identifier: String? = nil) -> String? {
+        guard let code = staticCode(at: url), let info = information(for: code),
+            SecStaticCodeCheckValidity(code, validationFlags, nil) == errSecSuccess
+        else { return nil }
+        if let identifier, info[kSecCodeInfoIdentifier as String] as? String != identifier {
+            return nil
+        }
+        if let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty {
+            return designatedRequirement(at: url)
+        }
+        guard let hash = info[kSecCodeInfoUnique as String] as? Data, !hash.isEmpty else {
+            return nil
+        }
+        return "cdhash H\"" + hash.map { String(format: "%02x", $0) }.joined() + "\""
+    }
+
     public static func designatedRequirement(at url: URL) -> String? {
         guard let code = staticCode(at: url) else { return nil }
         var requirement: SecRequirement?

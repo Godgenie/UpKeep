@@ -6,7 +6,6 @@ import Darwin
 import Foundation
 import OSLog
 import ObjectiveC
-import Security
 
 final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
     static var isAvailable: Bool {
@@ -15,8 +14,6 @@ final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
 
     private static let logger = Logger(
         subsystem: "com.chengzhong.Upkeep", category: "AppStoreUpdate")
-    private static let fallbackInstallLock = NSLock()
-    nonisolated(unsafe) private static var fallbackInstallAuthorization: AuthorizationRef?
 
     private var adamID: UInt64 = 0
     private var applicationURL: URL?
@@ -29,9 +26,9 @@ final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
     private var receiptHardLinkURL: URL?
     private var selfRetainer: AppStoreUpdateSession?
     private var isFinished = false
+    private var cancellationRequested = false
     private var downloadLifecycle = AppStoreDownloadLifecycle()
     private var purchaseGate = AppStorePurchaseGate()
-    private let finishLock = NSLock()
 
     func startUpdate(
         adamID: UInt64,
@@ -66,6 +63,7 @@ final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
         completionHandler = completion
         selfRetainer = self
         isFinished = false
+        cancellationRequested = false
         downloadLifecycle = AppStoreDownloadLifecycle()
         purchaseGate.reset()
 
@@ -135,6 +133,8 @@ final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
             return
         }
 
+        guard downloadLifecycle.acceptsDownloadEvents, !cancellationRequested else { return }
+        cancellationRequested = true
         if let currentDownload, let downloadQueue {
             ObjC.cancelDownload(downloadQueue, currentDownload)
         }
@@ -191,10 +191,16 @@ final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
 
         let canFallbackInstall =
             packageHardLinkURL != nil && receiptHardLinkURL != nil && applicationURL != nil
+        if let error {
+            Self.logger.notice(
+                "App Store 下载结束：\(error.domain, privacy: .public) \(error.code)，队列取消=\(cancelled)，主动取消=\(self.cancellationRequested)，安装文件齐全=\(canFallbackInstall)"
+            )
+        }
         switch Self.downloadCompletionDisposition(
             error: error,
             failed: failed,
             cancelled: cancelled,
+            cancellationRequested: cancellationRequested,
             installedPath: installedPath,
             canFallbackInstall: canFallbackInstall
         ) {
@@ -204,26 +210,23 @@ final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
                 return
             }
             guard downloadLifecycle.beginFallbackInstall() else { return }
-            Self.logger.info("App Store 安装失败，转交安装助手，应用编号：\(self.adamID)")
+            Self.logger.notice("App Store 安装失败，转交安装助手，应用编号：\(self.adamID)")
             progressHandler?(.indeterminate("正在连接安装助手…"))
             // Keep the session alive until installation and its completion callback finish.
             DispatchQueue.global(qos: .userInitiated).async { [self] in
-                let installError = Self.installDownloadedPackage(
-                    packageURL: packageHardLinkURL,
-                    receiptURL: receiptHardLinkURL,
-                    applicationURL: applicationURL,
-                    progress: { [weak self] progress in
+                do {
+                    try PrivilegedPackageInstaller.installAppStorePackage(
+                        packageURL: packageHardLinkURL, receiptURL: receiptHardLinkURL,
+                        applicationURL: applicationURL
+                    ) { [weak self] progress in
                         DispatchQueue.main.async { [weak self] in
                             guard let self, !self.isFinished else { return }
                             self.progressHandler?(progress)
                         }
                     }
-                )
-                DispatchQueue.main.async { [self] in
-                    complete(
-                        installedPath: installError == nil ? applicationURL.path : nil,
-                        error: installError
-                    )
+                    complete(installedPath: applicationURL.path, error: nil)
+                } catch {
+                    complete(installedPath: nil, error: error as NSError)
                 }
             }
             return
@@ -236,13 +239,20 @@ final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
         error: NSError?,
         failed: Bool,
         cancelled: Bool,
+        cancellationRequested: Bool = false,
         installedPath: String?,
         canFallbackInstall: Bool
     ) -> AppStoreDownloadCompletionDisposition {
-        if error?.domain == "PKInstallErrorDomain",
-            error?.code == 201,
-            canFallbackInstall
-        {
+        // CommerceKit also sets cancelled when it resets a download after PackageKit
+        // couldn't start installation. A cancellation requested by us always wins.
+        let installDidNotStart = error?.domain == "PKInstallErrorDomain" && error?.code == 201
+        if cancellationRequested || (cancelled && !installDidNotStart) {
+            return .complete(
+                installedPath: nil,
+                error: bridgeError(6, "App Store 更新已取消。")
+            )
+        }
+        if installDidNotStart && canFallbackInstall {
             return .fallbackInstall
         }
         if let error {
@@ -252,12 +262,6 @@ final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
             return .complete(
                 installedPath: nil,
                 error: bridgeError(5, "App Store 下载更新失败。")
-            )
-        }
-        if cancelled {
-            return .complete(
-                installedPath: nil,
-                error: bridgeError(6, "App Store 更新已取消。")
             )
         }
         return .complete(installedPath: installedPath, error: nil)
@@ -382,13 +386,8 @@ final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
             return
         }
 
-        finishLock.lock()
-        let shouldFinish = !isFinished
-        if shouldFinish {
-            isFinished = true
-        }
-        finishLock.unlock()
-        guard shouldFinish else { return }
+        guard !isFinished else { return }
+        isFinished = true
         downloadLifecycle.finish()
         if let error {
             Self.logger.error("App Store 更新失败：\(error.localizedDescription, privacy: .public)")
@@ -441,151 +440,10 @@ final class AppStoreUpdateSession: NSObject, @unchecked Sendable {
         receiptHardLinkURL = nil
     }
 
-    private static func installDownloadedPackage(
-        packageURL: URL,
-        receiptURL: URL,
-        applicationURL: URL,
-        progress: @escaping @Sendable (UpdateProgress) -> Void
-    ) -> NSError? {
-        switch PrivilegedPackageInstaller.installDownloadedPackage(
-            packageURL: packageURL,
-            receiptURL: receiptURL,
-            applicationURL: applicationURL,
-            progress: progress
-        ) {
-        case .installed:
-            return nil
-        case .failed(let error):
-            return error
-        case .unavailable:
-            break
-        }
-
-        fallbackInstallLock.lock()
-        defer { fallbackInstallLock.unlock() }
-
-        progress(.indeterminate("正在等待管理员授权…"))
-        let authorizationResult = cachedFallbackInstallAuthorization()
-        guard let authorization = authorizationResult.authorization else {
-            return authorizationResult.error
-        }
-        guard let execute = authorizationExecuteWithPrivileges else {
-            return bridgeError(1, "当前系统不支持 Upkeep 的 App Store 更新能力。")
-        }
-
-        let receiptDirectoryURL = applicationURL.appendingPathComponent(
-            "Contents/_MASReceipt",
-            isDirectory: true
-        )
-        let destinationReceiptURL = receiptDirectoryURL.appendingPathComponent("receipt")
-        let script = """
-            /usr/sbin/installer -dumplog -pkg "$1" -target / && \
-            /bin/mkdir -p "$3" && /bin/cp -f "$2" "$4" && \
-            /usr/sbin/chown 0:0 "$4" && /bin/chmod 644 "$4" && \
-            /usr/bin/mdimport "$5" && /bin/echo UPKEEP_INSTALL_OK
-            """
-        let arguments = [
-            "-c",
-            script,
-            "Upkeep",
-            packageURL.path,
-            receiptURL.path,
-            receiptDirectoryURL.path,
-            destinationReceiptURL.path,
-            applicationURL.path,
-        ]
-
-        progress(.indeterminate("正在安装…"))
-        var output = ""
-        let status = withCArgumentVector(arguments) { argv in
-            var pipe: UnsafeMutablePointer<FILE>?
-            let result = "/bin/sh".withCString { path in
-                execute(authorization, path, [], argv, &pipe)
-            }
-            if let pipe {
-                output = readPipe(pipe)
-            }
-            return result
-        }
-
-        if status != errAuthorizationSuccess {
-            return bridgeError(Int(status), "管理员安装进程无法启动。")
-        }
-        if !output.contains("UPKEEP_INSTALL_OK") {
-            let message = output.isEmpty ? "系统安装器未能完成更新。" : output
-            return bridgeError(3, message)
-        }
-        return nil
-    }
-
-    private static func cachedFallbackInstallAuthorization() -> (
-        authorization: AuthorizationRef?, error: NSError?
-    ) {
-        if let authorization = fallbackInstallAuthorization {
-            let status = copyExecuteRight(
-                for: authorization,
-                flags: [.extendRights]
-            )
-            if status == errAuthorizationSuccess {
-                return (authorization, nil)
-            }
-            AuthorizationFree(authorization, [])
-            fallbackInstallAuthorization = nil
-        }
-
-        var authorization: AuthorizationRef?
-        var status = AuthorizationCreate(nil, nil, [], &authorization)
-        guard status == errAuthorizationSuccess, let authorization else {
-            return (nil, bridgeError(Int(status), "无法创建管理员授权请求。"))
-        }
-
-        status = copyExecuteRight(
-            for: authorization,
-            flags: [.interactionAllowed, .preAuthorize, .extendRights]
-        )
-
-        if status != errAuthorizationSuccess {
-            AuthorizationFree(authorization, [])
-            let message =
-                status == errAuthorizationCanceled
-                ? "已取消管理员授权。"
-                : "未获得安装更新所需的管理员权限。"
-            return (nil, bridgeError(Int(status), message))
-        }
-
-        fallbackInstallAuthorization = authorization
-        return (authorization, nil)
-    }
-
-    private static func copyExecuteRight(
-        for authorization: AuthorizationRef,
-        flags: AuthorizationFlags
-    ) -> OSStatus {
-        kAuthorizationRightExecute.withCString { name in
-            var item = AuthorizationItem(name: name, valueLength: 0, value: nil, flags: 0)
-            return withUnsafeMutablePointer(to: &item) { itemPointer in
-                var rights = AuthorizationRights(count: 1, items: itemPointer)
-                return AuthorizationCopyRights(
-                    authorization,
-                    &rights,
-                    nil,
-                    flags,
-                    nil
-                )
-            }
-        }
-    }
-
-    private static func bridgeError(
-        _ code: Int,
-        _ description: String,
-        underlying: Error? = nil
-    ) -> NSError {
-        var userInfo: [String: Any] = [NSLocalizedDescriptionKey: description]
-        if let underlying {
-            userInfo[NSUnderlyingErrorKey] = underlying
-        }
-        return NSError(domain: "Upkeep.AppStoreBridge", code: code, userInfo: userInfo)
+    private static func bridgeError(_ code: Int, _ description: String) -> NSError {
+        NSError(
+            domain: "Upkeep.AppStoreBridge", code: code,
+            userInfo: [NSLocalizedDescriptionKey: description])
     }
 }
 
@@ -782,57 +640,4 @@ private enum ObjC {
             ObjCBool(false)
         )
     }
-}
-
-private typealias AuthorizationExecuteWithPrivilegesFn =
-    @convention(c) (
-        AuthorizationRef,
-        UnsafePointer<CChar>,
-        AuthorizationFlags,
-        UnsafePointer<UnsafeMutablePointer<CChar>?>,
-        UnsafeMutablePointer<UnsafeMutablePointer<FILE>?>?
-    ) -> OSStatus
-
-private let authorizationExecuteWithPrivileges: AuthorizationExecuteWithPrivilegesFn? = {
-    let handle =
-        dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW | RTLD_LOCAL)
-        ?? dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW | RTLD_LOCAL)
-    guard let handle, let symbol = dlsym(handle, "AuthorizationExecuteWithPrivileges") else {
-        return nil
-    }
-    return unsafeBitCast(symbol, to: AuthorizationExecuteWithPrivilegesFn.self)
-}()
-
-private func withCArgumentVector<T>(
-    _ arguments: [String],
-    _ body: (UnsafePointer<UnsafeMutablePointer<CChar>?>) -> T
-) -> T {
-    var pointers: [UnsafeMutablePointer<CChar>?] = arguments.map { argument in
-        argument.withCString { strdup($0) }
-    }
-    pointers.append(nil)
-    defer {
-        for pointer in pointers {
-            free(pointer)
-        }
-    }
-    return pointers.withUnsafeBufferPointer { buffer in
-        body(buffer.baseAddress!)
-    }
-}
-
-private func readPipe(_ pipe: UnsafeMutablePointer<FILE>) -> String {
-    var output = Data()
-    var buffer = [UInt8](repeating: 0, count: 4096)
-    while true {
-        let count = buffer.withUnsafeMutableBytes { rawBuffer in
-            fread(rawBuffer.baseAddress, 1, rawBuffer.count, pipe)
-        }
-        if count == 0 {
-            break
-        }
-        output.append(contentsOf: buffer.prefix(count))
-    }
-    fclose(pipe)
-    return String(data: output, encoding: .utf8) ?? ""
 }

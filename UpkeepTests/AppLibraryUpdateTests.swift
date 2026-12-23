@@ -229,6 +229,32 @@ final class AppLibraryUpdateTests: XCTestCase {
             library.selectedApplication?.installedUpdateConfiguration?.mechanism, .homebrew)
     }
 
+    func testExternalAppStoreUpdateClearsFailureOnlyAfterReachingTheTarget() async throws {
+        var original = makeUpdateApplication(
+            name: "NeteaseMusic", bundleIdentifier: "com.netease.163music")
+        original.updateConfiguration = UpdateConfiguration(mechanism: .appStore)
+        original.currentVersion = "3.1.12"
+        original.latestVersion = "3.1.15"
+
+        for version in ["3.1.12", "3.1.14", "3.1.15", "3.1.16"] {
+            var disk = original
+            disk.currentVersion = version
+            let library = AppLibrary(
+                applications: [original], scanner: UpdateSelectionScanner(applications: [disk]),
+                libraryStore: .memory())
+            let state = try XCTUnwrap(library.updateStatesByID[original.id])
+            state.fail("安装助手尚未启用")
+
+            await library.refreshInstalledApplications()
+
+            if version == "3.1.12" || version == "3.1.14" {
+                XCTAssertEqual(state.outcome, .failed(message: "安装助手尚未启用"))
+            } else {
+                XCTAssertNil(state.outcome)
+            }
+        }
+    }
+
     func testUpdateAllPlansOnlyUpdatesNotAlreadyRunning() async throws {
         let first = makeUpdateApplication(name: "First", bundleIdentifier: "com.example.first")
         let second = makeUpdateApplication(name: "Second", bundleIdentifier: "com.example.second")

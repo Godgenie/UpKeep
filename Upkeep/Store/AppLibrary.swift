@@ -635,6 +635,16 @@ final class AppLibrary {
     private func publish(_ applications: [AppRecord], selecting selection: AppRecord.ID?) {
         let applications = Self.uniqueApplications(
             Self.keepingRecords(of: refreshExcludedIDs, from: self.applications, in: applications))
+        // An update that failed here may have since finished in the App Store.
+        for disk in applications {
+            guard let state = updateStatesByID[disk.id], case .failed = state.outcome,
+                let previous = self.applications.first(where: { $0.id == disk.id }),
+                previous.bundleIdentifier == disk.bundleIdentifier,
+                !Self.hasSameInstalledVersion(previous, disk),
+                previous.hasNewerRelease(than: previous), !previous.hasNewerRelease(than: disk)
+            else { continue }
+            state.clearOutcome()
+        }
         self.applications = applications
         selectedApplicationID = Self.validSelection(
             selection,

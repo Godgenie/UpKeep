@@ -4,6 +4,38 @@ import XCTest
 @testable import UpkeepPrivilegedHelper
 
 final class PrivilegedHelperTests: XCTestCase {
+    func testRunningHelperChecksCurrentLocalHostSignatureAfterReplacement() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = root.appendingPathComponent("Upkeep")
+        func replaceHost(_ name: String, identifier: String = "com.chengzhong.Upkeep") throws {
+            if FileManager.default.fileExists(atPath: host.path) {
+                try FileManager.default.removeItem(at: host)
+            }
+            try FileManager.default.copyItem(
+                at: URL(fileURLWithPath: "/usr/bin/" + name), to: host)
+            XCTAssertNil(
+                PrivilegedHelper.run(
+                    "/usr/bin/codesign",
+                    arguments: [
+                        "--force", "--sign", "-", "--identifier", identifier, host.path,
+                    ]))
+        }
+
+        try replaceHost("true")
+        let helper = PrivilegedHelper(hostURL: host)
+        let old = try XCTUnwrap(helper.expectedClientRequirement)
+        try replaceHost("false")
+        let updated = try XCTUnwrap(helper.expectedClientRequirement)
+        XCTAssertTrue(updated.hasPrefix("cdhash "))
+        XCTAssertNotEqual(old, updated)
+        try replaceHost("true", identifier: "other.app")
+        XCTAssertNil(helper.expectedClientRequirement)
+        try FileManager.default.removeItem(at: host)
+        XCTAssertNil(helper.expectedClientRequirement)
+    }
+
     func testFindsHostApplicationFromAbsoluteHelperPath() {
         let executableURL = URL(
             fileURLWithPath:
@@ -22,6 +54,14 @@ final class PrivilegedHelperTests: XCTestCase {
                 from: URL(fileURLWithPath: "/usr/local/bin/UpkeepPrivilegedHelper")
             )
         )
+    }
+
+    func testAppStoreInstallRejectsMissingAdministratorConnection() {
+        var message: String?
+        PrivilegedHelper(hostURL: nil).installAppStorePackage(
+            packagePath: "", receiptPath: "", applicationPath: "",
+            withReply: { message = $0 })
+        XCTAssertEqual(message, "当前账户没有安装系统更新所需的管理员权限。")
     }
 
     func testRejectsInstallWhenHelperIsNotRoot() throws {

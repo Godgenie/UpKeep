@@ -50,6 +50,65 @@ final class AppStoreUpdateSessionTests: XCTestCase {
         }
     }
 
+    func testPackageKitResetMarkedCancelledStillUsesRetainedPackage() {
+        for failed in [false, true] {
+            let disposition = AppStoreUpdateSession.downloadCompletionDisposition(
+                error: NSError(domain: "PKInstallErrorDomain", code: 201), failed: failed,
+                cancelled: true, installedPath: nil, canFallbackInstall: true)
+            guard case .fallbackInstall = disposition else {
+                return XCTFail("CommerceKit resets the queue after a failed install start")
+            }
+        }
+    }
+
+    func testExplicitCancellationWinsOverPackageKitErrorEvenWithBothArtifacts() {
+        let disposition = AppStoreUpdateSession.downloadCompletionDisposition(
+            error: NSError(domain: "PKInstallErrorDomain", code: 201), failed: true,
+            cancelled: true, cancellationRequested: true,
+            installedPath: nil, canFallbackInstall: true)
+        guard case .complete(nil, let error) = disposition else {
+            return XCTFail("A cancelled download must never prompt or install")
+        }
+        XCTAssertEqual(error?.code, 6)
+    }
+
+    func testExplicitCancellationDoesNotDependOnQueueFlag() {
+        let disposition = AppStoreUpdateSession.downloadCompletionDisposition(
+            error: NSError(domain: "PKInstallErrorDomain", code: 201), failed: true,
+            cancelled: false, cancellationRequested: true,
+            installedPath: nil, canFallbackInstall: true)
+        guard case .complete(nil, let error) = disposition else {
+            return XCTFail("Cancellation must prevent authentication even before the queue replies")
+        }
+        XCTAssertEqual(error?.code, 6)
+    }
+
+    func testOtherCancellationsNeverUseRetainedPackage() {
+        for error in [
+            nil, NSError(domain: "PKInstallErrorDomain", code: 202),
+            NSError(domain: "Other", code: 201),
+        ] {
+            let disposition = AppStoreUpdateSession.downloadCompletionDisposition(
+                error: error, failed: true, cancelled: true, installedPath: nil,
+                canFallbackInstall: true)
+            guard case .complete(nil, let cancellation) = disposition else {
+                return XCTFail("Only PackageKit error 201 can be recovered")
+            }
+            XCTAssertEqual(cancellation?.code, 6)
+        }
+    }
+
+    func testResetWithMissingArtifactsReportsTheOriginalInstallationError() {
+        let expected = NSError(domain: "PKInstallErrorDomain", code: 201)
+        let disposition = AppStoreUpdateSession.downloadCompletionDisposition(
+            error: expected, failed: true, cancelled: true, installedPath: nil,
+            canFallbackInstall: false)
+        guard case .complete(nil, let error) = disposition else {
+            return XCTFail("A missing package or receipt must stop the update")
+        }
+        XCTAssertTrue(error === expected)
+    }
+
     func testInstallErrorIsPreservedWhenFallbackArtifactsAreMissing() {
         let expected = NSError(domain: "PKInstallErrorDomain", code: 201)
 

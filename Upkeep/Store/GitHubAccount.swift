@@ -4,7 +4,11 @@ import Observation
 @MainActor
 @Observable
 final class GitHubAccount {
-    static let shared = GitHubAccount()
+    static let shared: GitHubAccount = {
+        let account = GitHubAccount()
+        account.restoreSavedAccount()
+        return account
+    }()
 
     private(set) var login: String?
     private(set) var requiresReconnection = false
@@ -24,15 +28,29 @@ final class GitHubAccount {
     ) {
         self.credentialStore = credentialStore
         self.client = client
-        do {
-            credential = try credentialStore.load()
-            login = credential?.login
-            requiresReconnection =
-                credential.map {
-                    $0.invalidated || $0.expiresAt.map { $0 <= client.now() } == true
-                } ?? false
-        } catch {
-            storageError = GitHubAuthenticationError.credentialStorage.localizedDescription
+    }
+
+    /// A Keychain access prompt after an app replacement can block for minutes.
+    /// Keep other update sources usable and never restore over a later account change.
+    @discardableResult
+    func restoreSavedAccount() -> Task<Void, Never> {
+        let revision = connectionRevision
+        return Task { [credentialStore] in
+            let result = await Task.detached(priority: .utility) {
+                try credentialStore.load()
+            }.result
+            guard connectionRevision == revision else { return }
+            do {
+                guard let saved = try result.get() else { return }
+                credential = saved
+                login = saved.login
+                requiresReconnection =
+                    saved.invalidated
+                    || saved.expiresAt.map { $0 <= client.now() } == true
+                connectionRevision = UUID()
+            } catch {
+                storageError = GitHubAuthenticationError.credentialStorage.localizedDescription
+            }
         }
     }
 

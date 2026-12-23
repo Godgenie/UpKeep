@@ -142,3 +142,9 @@ JSON 接口的结果统一为 `ReleaseCandidate`：规则用 `RuleJSONReleasePar
 - 停止某个应用注册的系统级 launchd 服务。助手根据应用路径自己查找服务，只会停止程序位于该应用包内的服务。
 
 需要主程序和助手共同遵守的规则（比如 `PrivilegedTrashPolicy`、`LaunchJobPolicy`）放在 `UpkeepPrivilegedHelperProtocol` 中。
+
+本地 Ad-hoc 构建保留主程序的签名规则，XPC 双向校验包内对应可执行文件的代码哈希。分发时使用同一 Developer ID 签署助手和主程序并完成公证。替换本地构建后，系统中记录的旧签名可能导致助手无法启动。设置中的“重新注册助手”会等待旧服务注销完成再注册，仍需用户在“登录项”允许后台活动。
+
+所有操作共用 `PrivilegedHelperConnection`。每次新连接都校验当前主程序，本地构建更新后不沿用旧的代码哈希。握手失败时保留服务注册，只有用户明确选择“重新注册助手”才会注销旧服务。系统要求批准时停止。更新、卸载与注册操作串行执行。
+
+CommerceKit 在安装启动失败后清理下载队列时也可能标记为已取消。仅在没有主动取消、App Store 报告 `PKInstallErrorDomain 201` 且保留了安装包与收据时，才转交助手。先检查管理员身份，再在同一条连接中用 `deviceOwnerAuthenticationWithBiometrics` 验证本次操作。测试按钮执行相同的检查但不提交安装。取消、超时、断线均不重复提交或改用密码。

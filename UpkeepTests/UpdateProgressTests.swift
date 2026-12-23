@@ -23,7 +23,7 @@ final class UpdateProgressTests: XCTestCase {
             "正在安装…": .installing,
             "正在处理更新…": .installing,
             "正在连接安装助手…": .installing,
-            "正在等待管理员授权…": .installing,
+            "正在等待触控 ID 授权…": .installing,
             "正在完成…": .finishing,
             "正在重新打开…": .finishing,
         ]
